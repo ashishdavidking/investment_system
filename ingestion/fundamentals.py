@@ -90,7 +90,7 @@ class FundamentalIngestor:
 
         fundamentals_df = pd.DataFrame({
             "stock_id": stock_id,
-            "date": pd.to_datetime(df["date"]),
+            "date": pd.to_datetime(df["date"]).dt.date,
             "revenue": revenue,
             "net_income": net_income,
             "operating_cash_flow": cfo,

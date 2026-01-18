@@ -5,35 +5,44 @@ from backtest.backtest_engine import BacktestEngine
 from performance.metrics import PerformanceMetrics
 from benchmark.benchmark_engine import BenchmarkEngine
 
-# -----------------------------
-# Init DB
-# -----------------------------
-db = DBManager(DB_PATH)
 
-# -----------------------------
-# Run Backtest
-# -----------------------------
-bt = BacktestEngine(db)
-equity_curve = bt.run()   # <<< THIS WAS MISSING / OUT OF SCOPE
+# -------------------------------------------------
+# Backtest Orchestrator (Default Entry Point)
+# -------------------------------------------------
+def run_backtest():
+    db = DBManager(DB_PATH)
 
-print("📈 BACKTEST RESULT (Last 5 rows)")
-print(equity_curve.tail())
+    # -----------------------------
+    # Run Backtest
+    # -----------------------------
+    bt = BacktestEngine(db)
+    equity_curve = bt.run()
 
-# -----------------------------
-# Performance Metrics
-# -----------------------------
-metrics = PerformanceMetrics(equity_curve)
+    print("📈 BACKTEST RESULT (Last 5 rows)")
+    print(equity_curve.tail())
 
-print("\n📊 PERFORMANCE SUMMARY")
-print(metrics.summary())
+    # -----------------------------
+    # Performance Metrics
+    # -----------------------------
+    metrics = PerformanceMetrics(equity_curve)
 
-# -----------------------------
-# Benchmark Comparison
-# -----------------------------
-bench = BenchmarkEngine(db)
-bench_stats = bench.compare(equity_curve)
+    print("\n📊 PERFORMANCE SUMMARY")
+    print(metrics.summary())
 
-print("\n📊 BENCHMARK COMPARISON (vs NIFTY)")
-print(bench_stats)
+    # -----------------------------
+    # Benchmark Comparison
+    # -----------------------------
+    bench = BenchmarkEngine(db)
+    bench_stats = bench.compare(equity_curve)
 
-db.close()
+    print("\n📊 BENCHMARK COMPARISON (vs NIFTY)")
+    print(bench_stats)
+
+    db.close()
+
+
+# -------------------------------------------------
+# Main
+# -------------------------------------------------
+if __name__ == "__main__":
+    run_backtest()

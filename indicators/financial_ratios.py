@@ -87,7 +87,7 @@ class FinancialRatioEngine:
 
             rows.append({
                 "stock_id": row.stock_id,
-                "date": pd.Timestamp.today(),
+                "date": pd.Timestamp.today().date(),
                 **metrics
             })
 
