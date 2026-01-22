@@ -1,44 +1,55 @@
 import pandas as pd
-import numpy as np
 from database.db_manager import DBManager
+
 
 
 class SectorCycleEngine:
     def __init__(self, db: DBManager):
         self.db = db
 
-    def _sector_prices(self, sector):
-        q = f"""
-        SELECT p.date, AVG(p.close) as sector_price
-        FROM prices p
-        JOIN stocks s ON p.stock_id = s.stock_id
-        WHERE s.sector = '{sector}'
-        GROUP BY p.date
-        ORDER BY p.date
-        """
-        return self.db.read_df(q)
+    # --------------------------------------------------
+    # Classify sector cycle using SECTOR INDEX prices
+    # --------------------------------------------------
+    def classify_cycle(self, sector: str, as_of_date: str):
+        df = self.db.read_df(f"""
+            SELECT
+                date,
+                close
+            FROM index_prices
+            WHERE symbol = '{sector}'
+              AND date <= '{as_of_date}'
+            ORDER BY date
+        """)
 
-    def classify_cycle(self, sector):
-        df = self._sector_prices(sector)
+        # Need enough history for MA200
         if df.empty or len(df) < 200:
             return None
 
-        df["ma_50"] = df["sector_price"].rolling(50).mean()
-        df["ma_200"] = df["sector_price"].rolling(200).mean()
+        # Robust date parsing
+        df["date"] = pd.to_datetime(
+            df["date"],
+            format="mixed",
+            errors="coerce"
+        )
+        df = df.dropna(subset=["date"])
+        df = df.sort_values("date")
+
+        # Moving averages
+        df["ma_50"] = df["close"].rolling(50).mean()
+        df["ma_200"] = df["close"].rolling(200).mean()
 
         latest = df.iloc[-1]
 
-        if latest.sector_price > latest.ma_50 > latest.ma_200:
-            return "early" if df["sector_price"].pct_change(60).iloc[-1] > 0.10 else "mid"
+        if latest["ma_50"] > latest["ma_200"]:
+            return "EXPANSION"
+        else:
+            return "CONTRACTION"
 
-        if latest.sector_price < latest.ma_200:
-            return "down"
-
-        return "late"
-
-    def update_sector_state(self, sector):
-        stage = self.classify_cycle(sector)
-
+    # --------------------------------------------------
+    # Update CURRENT sector state (state table)
+    # --------------------------------------------------
+    def update_sector_state(self, sector: str, as_of_date: str):
+        stage = self.classify_cycle(sector, as_of_date)
         if stage is None:
             return
 
@@ -46,7 +57,7 @@ class SectorCycleEngine:
             "sector_name": sector,
             "cycle_stage": stage,
             "sentiment_score": None,
-            "last_updated": pd.Timestamp.today()
+            "last_updated": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
         }])
 
-        self.db.write_df(df, "sectors")
+        self.db.insert_or_replace("sectors", df)

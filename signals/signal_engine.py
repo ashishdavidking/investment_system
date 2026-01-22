@@ -1,18 +1,31 @@
-##signals_engine.py##
-
-
 import pandas as pd
 from database.db_manager import DBManager
 
 
-class SignalEngine:
+
+class HistoricalSignalEngine:
     def __init__(self, db: DBManager):
         self.db = db
 
-    def generate(self):
-        today = pd.Timestamp.today().strftime("%Y-%m-%d")
+    def run(self, start_date="2016-01-01"):
+        dates = self.db.read_df(f"""
+            SELECT DISTINCT date
+            FROM prices
+            WHERE date >= '{start_date}'
+            ORDER BY date
+        """)
 
-        query = """
+        dates["date"] = pd.to_datetime(dates["date"])
+        dates = dates[
+            (dates["date"].dt.month.isin([1, 4, 7, 10])) &
+            (dates["date"].dt.day <= 5)
+        ]
+
+        for d in dates["date"]:
+            self.generate_for_date(d.strftime("%Y-%m-%d"))
+
+    def generate_for_date(self, as_of_date):
+        query = f"""
         SELECT
             s.stock_id,
             s.symbol,
@@ -24,8 +37,21 @@ class SignalEngine:
             i.pe_ratio,
             i.fcf_yield
         FROM stocks s
-        JOIN indicators i ON s.stock_id = i.stock_id
-        LEFT JOIN sectors sec ON s.sector = sec.sector_name
+
+        JOIN (
+            SELECT i1.*
+            FROM indicators i1
+            WHERE i1.date = (
+                SELECT MAX(i2.date)
+                FROM indicators i2
+                WHERE i2.stock_id = i1.stock_id
+                  AND i2.date <= '{as_of_date}'
+            )
+        ) i ON s.stock_id = i.stock_id
+
+        LEFT JOIN sectors sec
+          ON s.sector = sec.sector_name
+         AND sec.date = '{as_of_date}'
         """
 
         df = self.db.read_df(query)
@@ -36,51 +62,19 @@ class SignalEngine:
 
         for _, r in df.iterrows():
             conviction = 0.0
-            reasons = []
 
-            # -----------------------------
-            # SECTOR
-            # -----------------------------
-            if r.cycle_stage == "early":
+            if r.cycle_stage in ["early", "mid"]:
                 conviction += 0.30
-                reasons.append("Sector early")
-            elif r.cycle_stage == "mid":
-                conviction += 0.20
-                reasons.append("Sector mid")
-            elif r.cycle_stage == "late":
-                conviction += 0.05
-                reasons.append("Sector late")
-            else:
-                conviction -= 0.30
-                reasons.append("Sector down")
-
-            # -----------------------------
-            # QUALITY
-            # -----------------------------
-            if r.roce and r.roce >= 0.15:
+            if r.roce is not None and r.roce >= 0.15:
                 conviction += 0.25
-                reasons.append("Strong ROCE")
-
-            if r.roe and r.roe >= 0.15:
+            if r.roe is not None and r.roe >= 0.15:
                 conviction += 0.15
-                reasons.append("Healthy ROE")
-
             if r.debt_to_equity is not None and r.debt_to_equity <= 1:
                 conviction += 0.10
-                reasons.append("Low leverage")
-
-            # -----------------------------
-            # VALUATION
-            # -----------------------------
-            if r.fcf_yield and r.fcf_yield > 0:
+            if r.fcf_yield is not None and r.fcf_yield > 0:
                 conviction += 0.10
-                reasons.append("Positive FCF")
 
-            if r.pe_ratio and r.pe_ratio < 30:
-                conviction += 0.10
-                reasons.append("Reasonable PE")
-
-            conviction = max(0, min(conviction, 1))
+            conviction = min(max(conviction, 0), 1)
 
             if conviction >= 0.65:
                 signal = "BUY"
@@ -93,11 +87,10 @@ class SignalEngine:
 
             rows.append({
                 "stock_id": r.stock_id,
-                "date": today,
+                "date": as_of_date,
                 "signal": signal,
                 "conviction": conviction,
-                "rationale": "; ".join(reasons)
+                "rationale": "Quarterly fundamental signal (PIT)"
             })
 
-        # 🔴 THE ONLY CORRECT WRITE METHOD
         self.db.insert_or_replace("signals", rows)

@@ -1,5 +1,5 @@
 import pandas as pd
-from database.db_manager import DBManager
+from investment_system.database.db_manager import DBManager
 
 
 class StockScreener:

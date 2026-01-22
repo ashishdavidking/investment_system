@@ -3,6 +3,7 @@ import numpy as np
 from database.db_manager import DBManager
 
 
+
 class FinancialRatioEngine:
     def __init__(self, db: DBManager):
         self.db = db

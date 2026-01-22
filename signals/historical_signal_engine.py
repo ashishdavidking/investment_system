@@ -2,12 +2,16 @@ import pandas as pd
 from database.db_manager import DBManager
 
 
+
 class HistoricalSignalEngine:
     def __init__(self, db: DBManager):
         self.db = db
 
+    # --------------------------------------------------
+    # Run historical signal generation
+    # --------------------------------------------------
     def run(self, start_date="2016-01-01"):
-        # Get quarterly rebalance dates (fund-grade)
+
         dates = self.db.read_df(f"""
             SELECT DISTINCT date
             FROM prices
@@ -15,68 +19,72 @@ class HistoricalSignalEngine:
             ORDER BY date
         """)
 
-        dates["date"] = pd.to_datetime(dates["date"])
+        # 🔑 FIX 1: robust mixed datetime parsing
+        dates["date"] = pd.to_datetime(
+            dates["date"],
+            format="mixed",
+            errors="coerce"
+        )
+        dates = dates.dropna(subset=["date"])
+
+        # Quarterly rebalance (fund-grade)
         dates = dates[dates["date"].dt.month.isin([1, 4, 7, 10])]
-        dates = dates[dates["date"].dt.day <= 5]  # first trading week
+        dates = dates[dates["date"].dt.day <= 5]
 
         for _, row in dates.iterrows():
             self.generate_for_date(row.date.strftime("%Y-%m-%d"))
 
-    def generate_for_date(self, as_of_date):
-        # 🔴 IMPORTANT: DO NOT FILTER INDICATORS BY DATE
+    # --------------------------------------------------
+    # Generate signals for one rebalance date
+    # --------------------------------------------------
+    def generate_for_date(self, as_of_date: str):
+
         query = """
         SELECT
             s.stock_id,
-            s.symbol,
             s.sector,
             sec.cycle_stage,
             i.roe,
             i.roce,
             i.debt_to_equity,
-            i.pe_ratio,
             i.fcf_yield
         FROM stocks s
-        JOIN indicators i ON s.stock_id = i.stock_id
-        LEFT JOIN sectors sec ON s.sector = sec.sector_name
+        JOIN indicators i
+            ON s.stock_id = i.stock_id
+        LEFT JOIN sectors sec
+            ON s.sector = sec.sector_name
         """
 
         df = self.db.read_df(query)
         if df.empty:
             return
 
-        rows = []
+        # ----------------------------
+        # VECTORISED CONVICTION LOGIC
+        # ----------------------------
+        df["conviction"] = 0.0
 
-        for _, r in df.iterrows():
-            conviction = 0.0
+        df.loc[df["cycle_stage"] == "EXPANSION", "conviction"] += 0.30
+        df.loc[df["roce"] >= 0.15, "conviction"] += 0.25
+        df.loc[df["roe"] >= 0.15, "conviction"] += 0.15
+        df.loc[df["debt_to_equity"] <= 1, "conviction"] += 0.10
+        df.loc[df["fcf_yield"] > 0, "conviction"] += 0.10
 
-            if r.cycle_stage in ["early", "mid"]:
-                conviction += 0.30
-            if r.roce and r.roce >= 0.15:
-                conviction += 0.25
-            if r.roe and r.roe >= 0.15:
-                conviction += 0.15
-            if r.debt_to_equity is not None and r.debt_to_equity <= 1:
-                conviction += 0.10
-            if r.fcf_yield and r.fcf_yield > 0:
-                conviction += 0.10
+        df["conviction"] = df["conviction"].clip(0, 1)
 
-            conviction = max(0, min(conviction, 1))
+        # ----------------------------
+        # SIGNAL MAPPING (vectorized)
+        # ----------------------------
+        df["signal"] = "AVOID"
+        df.loc[df["conviction"] >= 0.25, "signal"] = "REDUCE"
+        df.loc[df["conviction"] >= 0.45, "signal"] = "HOLD"
+        df.loc[df["conviction"] >= 0.65, "signal"] = "BUY"
 
-            if conviction >= 0.65:
-                signal = "BUY"
-            elif conviction >= 0.45:
-                signal = "HOLD"
-            elif conviction >= 0.25:
-                signal = "REDUCE"
-            else:
-                signal = "AVOID"
+        df["date"] = as_of_date
+        df["rationale"] = "Quarterly fundamental + sector regime signal"
 
-            rows.append({
-                "stock_id": r.stock_id,
-                "date": as_of_date,
-                "signal": signal,
-                "conviction": conviction,
-                "rationale": "Quarterly fundamental signal"
-            })
-
-        self.db.insert_or_replace("signals", rows)
+        # ----------------------------
+        # WRITE TO DB (FAST)
+        # ----------------------------
+        out = df[["stock_id", "date", "signal", "conviction", "rationale"]]
+        self.db.insert_or_replace("signals", out)

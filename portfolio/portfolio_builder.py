@@ -1,13 +1,26 @@
 import pandas as pd
 from database.db_manager import DBManager
-from config.settings import MAX_POSITION_WEIGHT, MAX_SECTOR_WEIGHT
+
+from config.settings import (
+    TOP_N,
+    MAX_POSITION_WEIGHT,
+    MAX_SECTOR_WEIGHT
+)
 
 
 class PortfolioBuilder:
     def __init__(self, db: DBManager):
         self.db = db
 
-    def build(self,as_of_date) -> pd.DataFrame:
+    def build(self, as_of_date: str) -> pd.DataFrame:
+        """
+        Build conviction-weighted Top-N portfolio as of a given date.
+        Cash is allowed by design.
+        """
+
+        # -------------------------------------------------
+        # 1️⃣ FETCH LATEST SIGNAL PER STOCK (PIT-SAFE)
+        # -------------------------------------------------
         query = f"""
         SELECT
             s.stock_id,
@@ -15,29 +28,34 @@ class PortfolioBuilder:
             s.sector,
             sg.signal,
             sg.conviction
-        FROM signals sg
-        JOIN stocks s
-            ON sg.stock_id = s.stock_id
-        WHERE sg.date <= '{as_of_date}'
+        FROM stocks s
+        JOIN (
+            SELECT sg1.*
+            FROM signals sg1
+            WHERE sg1.date = (
+                SELECT MAX(sg2.date)
+                FROM signals sg2
+                WHERE sg2.stock_id = sg1.stock_id
+                  AND sg2.date <= '{as_of_date}'
+            )
+        ) sg
+          ON sg.stock_id = s.stock_id
         """
 
         df = self.db.read_df(query)
 
-        # -------------------------------------------------
-        # HARD GUARD
-        # -------------------------------------------------
-        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        if df is None or df.empty:
             return pd.DataFrame(columns=["symbol", "sector", "weight"])
 
         # -------------------------------------------------
-        # SIGNAL FILTER
+        # 2️⃣ SIGNAL FILTER
         # -------------------------------------------------
         df = df[df["signal"].isin(["BUY", "HOLD", "REDUCE"])].copy()
         if df.empty:
             return pd.DataFrame(columns=["symbol", "sector", "weight"])
 
         # -------------------------------------------------
-        # CONVICTION (numeric + dampening)
+        # 3️⃣ CONVICTION ADJUSTMENT BY SIGNAL
         # -------------------------------------------------
         df["conviction"] = pd.to_numeric(df["conviction"], errors="coerce")
 
@@ -47,66 +65,66 @@ class PortfolioBuilder:
             "REDUCE": 0.3
         }
 
-        df["conviction"] = df["conviction"] * df["signal"].map(signal_multiplier)
-        df = df.dropna(subset=["conviction"])
+        df["adj_conviction"] = (
+            df["conviction"] * df["signal"].map(signal_multiplier)
+        )
+
+        df = df.dropna(subset=["adj_conviction"])
         if df.empty:
             return pd.DataFrame(columns=["symbol", "sector", "weight"])
 
         # -------------------------------------------------
-        # TOP-N WITH FILLERS
+        # 4️⃣ TOP-N SELECTION (CORE + FILLERS)
         # -------------------------------------------------
-        TOP_N = 25
+        # Rank ALL eligible stocks
+        df = df.sort_values("adj_conviction", ascending=False)
 
-        core = df[df["signal"].isin(["BUY", "HOLD"])]
-        fillers = df[df["signal"] == "REDUCE"]
+        # Take true Top-N
+        df = df.head(TOP_N).reset_index(drop=True)
 
-        core = core.sort_values("conviction", ascending=False)
-        fillers = fillers.sort_values("conviction", ascending=False)
 
-        selected = core.copy()
-        remaining = TOP_N - len(selected)
-
-        if remaining > 0 and not fillers.empty:
-            selected = pd.concat([selected, fillers.head(remaining)])
-
-        df = selected.reset_index(drop=True)
-
-        if df.empty:
-            return pd.DataFrame(columns=["symbol", "sector", "weight"])
+        # df = selected.reset_index(drop=True)
+        # if df.empty:
+        #     return pd.DataFrame(columns=["symbol", "sector", "weight"])
 
         # -------------------------------------------------
-        # GROUP-LEVEL EXPOSURE ALLOCATION (KEY FIX)
+        # 5️⃣ SLEEVE ALLOCATION (CORE vs FILLER)
         # -------------------------------------------------
-        CORE_TARGET_EXPOSURE = 0.70
-        FILLER_TARGET_EXPOSURE = 0.30
+        CORE_EXPOSURE = 1.00
+        FILLER_EXPOSURE = 0.30
 
         core = df[df["signal"].isin(["BUY", "HOLD"])].copy()
         fillers = df[df["signal"] == "REDUCE"].copy()
 
         if not core.empty:
-            core["weight"] = core["conviction"] / core["conviction"].sum()
-            core["weight"] *= CORE_TARGET_EXPOSURE
+            core["weight"] = (
+                core["adj_conviction"] /
+                core["adj_conviction"].sum()
+            ) * CORE_EXPOSURE
 
         if not fillers.empty:
-            fillers["weight"] = fillers["conviction"] / fillers["conviction"].sum()
-            fillers["weight"] *= FILLER_TARGET_EXPOSURE
+            fillers["weight"] = (
+                fillers["adj_conviction"] /
+                fillers["adj_conviction"].sum()
+            ) * FILLER_EXPOSURE
 
         df = pd.concat([core, fillers])
 
         # -------------------------------------------------
-        # POSITION CAP (applied AFTER group allocation)
+        # 6️⃣ SECTOR CAPS (FIRST)
+        # -------------------------------------------------
+        sector_sum = df.groupby("sector")["weight"].transform("sum")
+
+        df.loc[sector_sum > MAX_SECTOR_WEIGHT, "weight"] *= (
+            MAX_SECTOR_WEIGHT / sector_sum
+        )
+
+        # -------------------------------------------------
+        # 7️⃣ POSITION CAPS (SECOND)
         # -------------------------------------------------
         df["weight"] = df["weight"].clip(upper=MAX_POSITION_WEIGHT)
 
-        # -------------------------------------------------
-        # SECTOR CAPS
-        # -------------------------------------------------
-        sector_weight = df.groupby("sector")["weight"].transform("sum")
-        df.loc[sector_weight > MAX_SECTOR_WEIGHT, "weight"] *= (
-            MAX_SECTOR_WEIGHT / sector_weight
-        )
-
-        # ❌ NO FINAL NORMALIZATION
-        # Cash is allowed and intentional
+        # ❗ NO FINAL NORMALIZATION
+        # Remaining weight = cash (intentional)
 
         return df[["symbol", "sector", "weight"]]

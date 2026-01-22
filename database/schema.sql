@@ -115,3 +115,27 @@ CREATE TABLE IF NOT EXISTS performance (
     drawdown REAL,
     cash_weight REAL
 );
+-- ===============================
+-- alpha_permission
+-- ===============================
+CREATE TABLE IF NOT EXISTS alpha_permission (
+    date DATE PRIMARY KEY,
+
+    -- Gate outputs
+    breadth_pass BOOLEAN NOT NULL,
+    expansion_pass BOOLEAN NOT NULL,
+    coherence_pass BOOLEAN NOT NULL,
+
+    -- Kill switch
+    fail_override BOOLEAN NOT NULL,
+
+    -- Derived state
+    raw_alpha_pass BOOLEAN NOT NULL,
+    persistence_count INTEGER NOT NULL,
+    cooldown_remaining INTEGER NOT NULL,
+
+    -- Final verdict (ONLY field system should read)
+    alpha_permitted BOOLEAN NOT NULL,
+
+    notes TEXT
+);
